@@ -1,0 +1,62 @@
+MarginTab 3.2 — 第三方组件与致谢
+=================================
+
+MarginTab 是独立编写的 Python 程序（PySide6 + Win32 API），界面与交互为原创实现。
+以下项目在本软件的设计或运行中起到作用，在此致谢，并附上各自的许可声明。
+
+1. EdgeFlow（设计参考）
+----------------------
+项目地址：https://github.com/VeiQiuLab/EdgeFlow
+作者 / 版权：Copyright (c) 2026 EdgeFlow contributors
+许可协议：MIT License（开源）
+
+说明：MarginTab 的贴边停靠 / 自动隐藏 / 拖拽停靠的整体思路、窗口黑名单、部分默认参数
+（如收起延迟 280ms、动画时长 230ms、唤出热区 15px、磁吸距离 40px）以及部分日志措辞
+参考自 EdgeFlow。MarginTab 是 Python 重写实现，未包含其 C++ 源代码；按 MIT 协议要求，
+在此保留其版权与许可声明：
+
+    MIT License
+
+    Copyright (c) 2026 EdgeFlow contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+2. PySide6 / Qt for Python（LGPLv3）
+-----------------------------------
+项目地址：https://www.qt.io/qt-for-python
+版权：The Qt Company Ltd. 及贡献者
+许可协议：LGPLv3（也可选择 GPLv3 或商业许可）
+用途：Qt 官方 Python 绑定，本软件的界面运行环境（以动态库形式随程序分发）。
+
+3. PySide6-Fluent-Widgets（GPLv3）
+----------------------------------
+项目地址：https://github.com/zhiyiYo/PyQt-Fluent-Widgets
+版权：Copyright (c) 2021 zhiyiYo
+许可协议：GPLv3（商业用途可向作者购买商业许可）
+用途：Win11 Fluent Design 风格的界面控件库。
+
+4. PyInstaller（GPLv2-or-later，含打包例外）
+--------------------------------------------
+项目地址：https://pyinstaller.org
+许可协议：GPLv2-or-later with a special exception which allows to use
+PyInstaller to build and distribute non-free programs.
+用途：把程序打包成免安装的 exe（仅使用其引导程序与打包工具，不修改其源码）。
+
+以上项目的完整许可证文本可在各自项目主页查看；如本文件有遗漏，以各项目官方
+仓库中的 LICENSE 文件为准。
