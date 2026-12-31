@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 import sys
 
 from .easing import REVEAL_CURVES
@@ -16,6 +17,12 @@ def app_dir():
 
 def config_path():
     return os.path.join(app_dir(), "config.json")
+
+
+def docked_state_path():
+    """Snapshot of docked windows written right before an in-app update and
+    restored by the new version on its first launch."""
+    return os.path.join(app_dir(), "docked_state.json")
 
 
 def log_path():
@@ -45,9 +52,15 @@ DEFAULT_CONFIG = {
         "edge_switch_pct": 12,
         "visible_pixels": 8,
         "strip_color": "#29F1FF",
+        "strip_color_mode": "fixed",      # fixed | auto (auto = from app icon's dominant colour)
+        "app_colors": {},                 # {"proc.exe": "#RRGGBB" | "auto"}
+        "app_styles": {},                 # per-app strip style {"proc.exe": {strip_opacity, strip_length_mode, visible_pixels, edge_pos, hide_taskbar}}
         "strip_opacity": 95,
         "strip_length_mode": "custom",
         "strip_length": 200,
+        "strip_align": "window",
+        "strip_offset": 0,                # px from top/left edge, used when strip_align == "custom"
+        "edge_pos": {},                   # per-edge {"left"|"right"|"top"|"bottom": {align, offset, length}}
         "reveal_zone": 15,
         "hide_delay_ms": 280,
         "animation_ms": 230,
@@ -62,6 +75,9 @@ DEFAULT_CONFIG = {
     "auto_pin": [],
     "auto_dock": [],
     "autostart": False,
+    "show_onboarding": True,
+    "check_updates": True,
+    "update_repo": "aowana/MarginTab",
 }
 
 
@@ -138,6 +154,111 @@ def load(path=None):
     d["strip_length"] = max(40, min(3000, int(d.get("strip_length", 200))))
     if d.get("strip_length_mode") not in ("custom", "full", "window", "none"):
         d["strip_length_mode"] = "custom"
+    if d.get("strip_align") not in ("window", "start", "center", "end", "custom"):
+        d["strip_align"] = "window"
+    try:
+        d["strip_offset"] = max(0, min(8000, int(d.get("strip_offset", 0))))
+    except (TypeError, ValueError):
+        d["strip_offset"] = 0
+    if d.get("strip_color_mode") not in ("fixed", "auto"):
+        d["strip_color_mode"] = "fixed"
+    # per-edge strip position / length: read straight from the file because the
+    # generic merge drops keys of an empty default dict; edges missing from the
+    # file inherit the legacy global strip_align / strip_offset / strip_length
+    raw_ep = {}
+    if isinstance(data, dict) and isinstance(data.get("dock"), dict):
+        raw_ep = data["dock"].get("edge_pos") or {}
+    legacy_align = d.get("strip_align", "window")
+    legacy_offset = d.get("strip_offset", 0)
+    legacy_length = d.get("strip_length", 200)
+    edge_pos = {}
+    for edge in ("left", "right", "top", "bottom"):
+        e = raw_ep.get(edge) if isinstance(raw_ep, dict) else None
+        if not isinstance(e, dict):
+            e = {}
+        al = e.get("align", legacy_align)
+        if al not in ("window", "start", "center", "end", "custom"):
+            al = legacy_align if legacy_align in ("window", "start", "center", "end", "custom") else "window"
+        try:
+            off = max(0, min(8000, int(e.get("offset", legacy_offset))))
+        except (TypeError, ValueError):
+            off = 0
+        try:
+            ln = max(40, min(3000, int(e.get("length", legacy_length))))
+        except (TypeError, ValueError):
+            ln = 200
+        edge_pos[edge] = {"align": al, "offset": off, "length": ln}
+    d["edge_pos"] = edge_pos
+    # per-app strip colours ({"proc.exe": "#RRGGBB" | "auto"}): read straight from
+    # the file because the generic merge drops keys of an empty default dict
+    raw_ac = {}
+    if isinstance(data, dict) and isinstance(data.get("dock"), dict):
+        raw_ac = data["dock"].get("app_colors") or {}
+    ac = {}
+    if isinstance(raw_ac, dict):
+        for k, v in list(raw_ac.items())[:200]:
+            key = str(k or "").strip().lower()
+            if not key or len(key) > 260:
+                continue
+            if isinstance(v, str) and v.strip().lower() == "auto":
+                ac[key] = "auto"
+            elif isinstance(v, str) and re.match(r"^#[0-9A-Fa-f]{6}$", v.strip()):
+                ac[key] = v.strip().upper()
+    d["app_colors"] = ac
+    # per-app strip styles: read straight from the file (same reason as above);
+    # missing keys / edges inherit the global defaults at runtime
+    raw_st = {}
+    if isinstance(data, dict) and isinstance(data.get("dock"), dict):
+        raw_st = data["dock"].get("app_styles") or {}
+    app_styles = {}
+    if isinstance(raw_st, dict):
+        for k, v in list(raw_st.items())[:200]:
+            key = str(k or "").strip().lower()
+            if not key or len(key) > 260 or not isinstance(v, dict):
+                continue
+            st = {}
+            if "strip_opacity" in v:
+                try:
+                    st["strip_opacity"] = max(10, min(100, int(v["strip_opacity"])))
+                except (TypeError, ValueError):
+                    pass
+            if "visible_pixels" in v:
+                try:
+                    st["visible_pixels"] = max(4, min(40, int(v["visible_pixels"])))
+                except (TypeError, ValueError):
+                    pass
+            if "strip_length_mode" in v and v.get("strip_length_mode") in ("custom", "full", "window", "none"):
+                st["strip_length_mode"] = v.get("strip_length_mode")
+            if "hide_taskbar" in v:
+                hv = v.get("hide_taskbar")
+                if isinstance(hv, str):
+                    hv = hv.strip().lower() not in ("0", "false", "no", "off", "")
+                st["hide_taskbar"] = bool(hv)
+            ep_raw = v.get("edge_pos")
+            if isinstance(ep_raw, dict):
+                ep_st = {}
+                for edge in ("left", "right", "top", "bottom"):
+                    e = ep_raw.get(edge)
+                    if not isinstance(e, dict):
+                        continue
+                    base = edge_pos.get(edge, {"align": "window", "offset": 0, "length": 200})
+                    al = e.get("align", base["align"])
+                    if al not in ("window", "start", "center", "end", "custom"):
+                        al = base["align"]
+                    try:
+                        off = max(0, min(8000, int(e.get("offset", base["offset"]))))
+                    except (TypeError, ValueError):
+                        off = base["offset"]
+                    try:
+                        ln = max(40, min(3000, int(e.get("length", base["length"]))))
+                    except (TypeError, ValueError):
+                        ln = base["length"]
+                    ep_st[edge] = {"align": al, "offset": off, "length": ln}
+                if ep_st:
+                    st["edge_pos"] = ep_st
+            if st:
+                app_styles[key] = st
+    d["app_styles"] = app_styles
     col = str(d.get("strip_color", "#29F1FF") or "").strip()
     if not (col.startswith("#") and len(col) == 7):
         col = "#29F1FF"
@@ -191,6 +312,15 @@ def load(path=None):
                 item["exe"] = str(e.get("exe"))
             ad.append(item)
     cfg["auto_dock"] = ad
+    for bk in ("show_onboarding", "check_updates"):
+        v = cfg.get(bk, True)
+        if isinstance(v, str):
+            v = v.strip().lower() not in ("0", "false", "no", "off", "")
+        cfg[bk] = bool(v)
+    repo = str(cfg.get("update_repo") or "").strip()
+    if not repo or "/" not in repo or any(ch.isspace() for ch in repo):
+        repo = "aowana/MarginTab"
+    cfg["update_repo"] = repo[:100]
     return cfg
 
 

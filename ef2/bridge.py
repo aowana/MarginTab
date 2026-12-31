@@ -11,3 +11,4 @@ class Bridge(QObject):
     configChanged = Signal()          # native side changed config (exclude hotkey)
     toast = Signal(str, str)          # title, content
     hud = Signal(str)                 # one-line status hint shown at screen center
+    dragMagnet = Signal(int, int)     # while dragging: (magnet px, guard px); px=0 hides the preview

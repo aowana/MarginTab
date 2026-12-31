@@ -1,12 +1,14 @@
 """Win32 API ctypes bindings and small helpers used by MarginTab."""
 
 import ctypes
+import os
 from ctypes import wintypes as wt
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -102,6 +104,7 @@ GWL_EXSTYLE = -20
 WS_CHILD = 0x40000000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
 WS_EX_NOACTIVATE = 0x08000000
 
 GW_OWNER = 4
@@ -113,6 +116,7 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 SWP_HIDEWINDOW = 0x0080
+SWP_FRAMECHANGED = 0x0020
 
 WS_POPUP = 0x80000000
 WS_EX_LAYERED = 0x00080000
@@ -120,6 +124,8 @@ WS_EX_TRANSPARENT = 0x00000020
 LWA_ALPHA = 0x00000002
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
+SW_MINIMIZE = 6
+SW_SHOWMINNOACTIVE = 7
 SW_RESTORE = 9
 
 WM_PAINT = 0x000F
@@ -155,8 +161,14 @@ user32.SetWindowPos.restype = wt.BOOL
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.GetWindowLongW.restype = wt.LONG
 
+user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, wt.LONG]
+user32.SetWindowLongW.restype = wt.LONG
+
 user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
 user32.GetAncestor.restype = wt.HWND
+
+user32.WindowFromPoint.argtypes = [POINT]
+user32.WindowFromPoint.restype = wt.HWND
 
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindow.restype = wt.HWND
@@ -418,6 +430,18 @@ def cursor_pos():
     return (p.x, p.y)
 
 
+def window_from_point(x, y):
+    """Top-level (root) window under a screen point, or 0."""
+    try:
+        h = user32.WindowFromPoint(POINT(int(x), int(y))) or 0
+        if not h:
+            return 0
+        root = user32.GetAncestor(h, GA_ROOT)
+        return root or h
+    except Exception:
+        return 0
+
+
 def is_cloaked(hwnd):
     cloaked = ctypes.c_int(0)
     try:
@@ -578,3 +602,195 @@ def register_message_window(class_name, title, wndproc):
         0, class_name, title, 0, 0, 0, 0, 0, HWND_MESSAGE, None, hinst, None
     )
     return hwnd, hinst
+
+
+# ---------------------------------------------------------------- window icon
+# Used for "strip colour follows the app icon's dominant colour".
+WM_GETICON = 0x007F
+ICON_BIG = 1
+ICON_SMALL = 0
+ICON_SMALL2 = 2
+GCLP_HICON = -14
+GCLP_HICONSM = -34
+
+
+class ICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", wt.BOOL),
+        ("xHotspot", wt.DWORD),
+        ("yHotspot", wt.DWORD),
+        ("hbmMask", wt.HBITMAP),
+        ("hbmColor", wt.HBITMAP),
+    ]
+
+
+class BITMAP(ctypes.Structure):
+    _fields_ = [
+        ("bmType", wt.LONG),
+        ("bmWidth", wt.LONG),
+        ("bmHeight", wt.LONG),
+        ("bmWidthBytes", wt.LONG),
+        ("bmPlanes", wt.WORD),
+        ("bmBitsPixel", wt.WORD),
+        ("bmBits", ctypes.c_void_p),
+    ]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD),
+        ("biWidth", wt.LONG),
+        ("biHeight", wt.LONG),
+        ("biPlanes", wt.WORD),
+        ("biBitCount", wt.WORD),
+        ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD),
+        ("biXPelsPerMeter", wt.LONG),
+        ("biYPelsPerMeter", wt.LONG),
+        ("biClrUsed", wt.DWORD),
+        ("biClrImportant", wt.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+
+user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.SendMessageW.restype = LRESULT
+_GetClassLongPtr = getattr(user32, "GetClassLongPtrW", user32.GetClassLongW)
+_GetClassLongPtr.argtypes = [wt.HWND, ctypes.c_int]
+_GetClassLongPtr.restype = ctypes.c_void_p
+user32.GetIconInfo.argtypes = [wt.HICON, ctypes.POINTER(ICONINFO)]
+user32.GetIconInfo.restype = wt.BOOL
+user32.DestroyIcon.argtypes = [wt.HICON]
+user32.DestroyIcon.restype = wt.BOOL
+shell32.ExtractIconExW.argtypes = [
+    wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.HICON), ctypes.POINTER(wt.HICON), wt.UINT,
+]
+shell32.ExtractIconExW.restype = wt.UINT
+user32.GetDC.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.DeleteDC.argtypes = [wt.HDC]
+gdi32.DeleteDC.restype = wt.BOOL
+gdi32.GetObjectW.argtypes = [wt.HGDIOBJ, ctypes.c_int, ctypes.c_void_p]
+gdi32.GetObjectW.restype = ctypes.c_int
+gdi32.GetDIBits.argtypes = [
+    wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wt.UINT,
+]
+gdi32.GetDIBits.restype = ctypes.c_int
+
+
+def _window_hicon(hwnd, exe_path=""):
+    """Return (hicon, owned) for a window: WM_GETICON -> class icon -> exe icon."""
+    for kind in (ICON_BIG, ICON_SMALL, ICON_SMALL2):
+        try:
+            h = user32.SendMessageW(hwnd, WM_GETICON, kind, 0)
+        except Exception:
+            h = 0
+        if h:
+            return h, False
+    for idx in (GCLP_HICON, GCLP_HICONSM):
+        try:
+            h = _GetClassLongPtr(hwnd, idx)
+        except Exception:
+            h = 0
+        if h:
+            return h, False
+    if exe_path:
+        try:
+            if os.path.isfile(exe_path):
+                large = wt.HICON()
+                small = wt.HICON()
+                n = shell32.ExtractIconExW(exe_path, 0, ctypes.byref(large), ctypes.byref(small), 1)
+                if n:
+                    if large.value:
+                        if small.value:
+                            user32.DestroyIcon(small.value)
+                        return large.value, True
+                    if small.value:
+                        return small.value, True
+        except Exception:
+            pass
+    return 0, False
+
+
+def window_icon_pixels(hwnd, exe_path="", size=32):
+    """Extract a window's icon as (width, height, rgba_bytes).
+
+    ``rgba_bytes`` has 4 bytes per pixel (R, G, B, A), row-major, top-down.
+    Returns None when the window has no colour icon (e.g. only a monochrome one).
+    """
+    hicon, owned = _window_hicon(hwnd, exe_path)
+    if not hicon:
+        return None
+    ii = ICONINFO()
+    hdc = None
+    mem = None
+    try:
+        if not user32.GetIconInfo(hicon, ctypes.byref(ii)):
+            return None
+        if not ii.hbmColor:
+            return None  # monochrome icon (hbmMask only)
+        bm = BITMAP()
+        if not gdi32.GetObjectW(ii.hbmColor, ctypes.sizeof(BITMAP), ctypes.byref(bm)):
+            return None
+        w = int(bm.bmWidth) or int(size)
+        h = abs(int(bm.bmHeight)) or int(size)
+        if w <= 0 or h <= 0 or w > 256 or h > 256:
+            w, h = int(size), int(size)
+        hdc = user32.GetDC(0)
+        mem = gdi32.CreateCompatibleDC(hdc)
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # top-down
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        buf = (ctypes.c_ubyte * (w * h * 4))()
+        got = gdi32.GetDIBits(mem, ii.hbmColor, 0, h, ctypes.byref(buf), ctypes.byref(bmi), 0)
+        if got <= 0:
+            return None
+        raw = bytes(buf)
+        has_alpha = any(raw[i] for i in range(3, len(raw), 4))
+        out = bytearray(w * h * 4)
+        if has_alpha:
+            for i in range(0, len(raw), 4):
+                out[i] = raw[i + 2]      # R
+                out[i + 1] = raw[i + 1]  # G
+                out[i + 2] = raw[i]      # B
+                out[i + 3] = raw[i + 3]  # A
+        else:
+            for i in range(0, len(raw), 4):
+                out[i] = raw[i + 2]
+                out[i + 1] = raw[i + 1]
+                out[i + 2] = raw[i]
+                out[i + 3] = 255
+        return (w, h, bytes(out))
+    except Exception:
+        return None
+    finally:
+        try:
+            if ii.hbmColor:
+                gdi32.DeleteObject(ii.hbmColor)
+            if ii.hbmMask:
+                gdi32.DeleteObject(ii.hbmMask)
+        except Exception:
+            pass
+        try:
+            if mem:
+                gdi32.DeleteDC(mem)
+            if hdc:
+                user32.ReleaseDC(0, hdc)
+        except Exception:
+            pass
+        if owned and hicon:
+            try:
+                user32.DestroyIcon(hicon)
+            except Exception:
+                pass

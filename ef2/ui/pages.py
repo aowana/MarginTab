@@ -7,9 +7,9 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout
 from qfluentwidgets import (
-    ScrollArea, TitleLabel, BodyLabel, CaptionLabel, SwitchButton,
+    ScrollArea, TitleLabel, SubtitleLabel, BodyLabel, CaptionLabel, SwitchButton,
     CheckBox, SpinBox, PushButton, TransparentToolButton,
-    HyperlinkCard, ComboBox, ColorPickerButton, FluentIcon as FIF,
+    HyperlinkCard, ComboBox, FluentIcon as FIF,
 )
 
 from .. import __version__ as APP_VERSION
@@ -19,12 +19,19 @@ from ..easing import REVEAL_CURVES, REVEAL_CURVE_IDS
 from .widgets import (
     Card, Row, HotkeyEdit, AppRow, AppPickerDialog, clear_layout,
     icon_for_exe, pretty_hotkey, mute_label, CurvePreview, CurveDialog,
+    DesktopStripEditor, ColorField, auto_strip_color,
 )
 
 EDGE_LABELS = {"left": "左侧", "right": "右侧", "top": "顶部", "bottom": "底部"}
 EDGE_ORDER = ["left", "right", "top", "bottom"]
 LEN_MODE_KEYS = ["custom", "full", "window", "none"]
 LEN_MODE_LABELS = ["自定义", "满屏", "窗口高度", "隐藏"]
+ALIGN_KEYS = ["window", "start", "center", "end", "custom"]
+ALIGN_LABELS = ["跟随窗口（默认）", "靠上 / 靠左", "居中", "靠下 / 靠右", "自定义位置（可拖动）"]
+COLOR_MODE_KEYS = ["fixed", "auto"]
+COLOR_MODE_LABELS = ["自定义颜色（使用我的颜色）", "跟随软件图标（自动取色）"]
+APPCOLOR_MODE_KEYS = ["color", "auto"]
+APPCOLOR_MODE_LABELS = ["自定义颜色", "自动（图标主色）"]
 
 HOTKEY_META = [
     ("dock_left", "停靠到屏幕左侧 / 取消", "把当前窗口收到屏幕左边缘；对已停靠的同一窗口再按一次则取消停靠"),
@@ -68,7 +75,12 @@ class Page(ScrollArea):
 class DockPage(Page):
     def __init__(self, win):
         super().__init__(win)
-        self.header("贴边隐藏", "设置停靠边缘、细条颜色 / 不透明度 / 长度与鼠标唤出热区；修改后立即生效")
+        self._loading = True
+        self._app = None
+        self.header(
+            "贴边隐藏",
+            "先选择一个运行中的应用贴靠，再调整这个软件专属的细条颜色 / 不透明度 / 长度 / 位置与厚度；修改后立即生效",
+        )
 
         # -- basic switches
         self.card_basic = Card("基本")
@@ -95,30 +107,92 @@ class DockPage(Page):
         self.card_edges.add_layout(row)
         self.vbox.addWidget(self.card_edges)
 
-        # -- strip appearance
-        self.card_strip = Card("边缘细条", "窗口收起后贴在屏幕边缘的细条外观：颜色、不透明度、长度和厚度")
-        self.btn_color = ColorPickerButton(QColor("#29F1FF"), "细条颜色", self)
-        self.btn_color.colorChanged.connect(self._on_color)
-        self.card_strip.add(Row("细条颜色", "点击色块选择任意颜色", self.btn_color))
+        # -- docked apps: pick a running app first, its settings show below
+        self.card_apps = Card(
+            "贴边应用",
+            "先选择要贴靠的应用：点下面「选择运行中的应用贴靠…」从正在运行的应用里选一个，它的窗口会立刻贴靠到屏幕边缘；选中应用后在下方调整该软件专属的设置。点右侧 × 可移出",
+        )
+        self.app_layout = QVBoxLayout()
+        self.app_layout.setSpacing(6)
+        self._app_rows = {}
+        self.card_apps.add_layout(self.app_layout)
+        row_pick = QHBoxLayout()
+        row_pick.setSpacing(10)
+        self.btn_pick_app = PushButton("选择运行中的应用贴靠…", self)
+        self.btn_pick_app.setIcon(FIF.ADD)
+        self.btn_pick_app.clicked.connect(self._pick_app)
+        row_pick.addWidget(self.btn_pick_app)
+        row_pick.addStretch(1)
+        self.card_apps.add_layout(row_pick)
+        self.vbox.addWidget(self.card_apps)
+
+        # -- per-app settings (only visible after an app is selected)
+        self.card_detail = Card(None)
+        self.lbl_detail_title = SubtitleLabel("应用设置", self)
+        self.card_detail.add(self.lbl_detail_title)
+
+        self.cb_app_color_mode = ComboBox(self)
+        self.cb_app_color_mode.addItems(APPCOLOR_MODE_LABELS)
+        self.cb_app_color_mode.setFixedWidth(150)
+        self.cb_app_color_mode.activated.connect(self._on_app_color_mode)
+        self.btn_app_color = ColorField(QColor("#29F1FF"), "细条颜色", self, width=132)
+        self.btn_app_color.colorChanged.connect(self._on_app_color_pick)
+        self.card_detail.add(
+            Row(
+                "细条颜色",
+                "只作用于这个软件停靠后显示的细条：「自定义颜色」用右侧色块选的颜色；「自动（图标主色）」按该软件图标的主色自动生成柔和的颜色",
+                [self.cb_app_color_mode, self.btn_app_color],
+            )
+        )
+
         self.sp_opacity = self._spin(10, 100, "%", 150)
-        self.sp_opacity.valueChanged.connect(lambda v: self._set("strip_opacity", int(v)))
-        self.card_strip.add(Row("细条不透明度", "100% 为完全不透明，数值越低越通透", self.sp_opacity))
+        self.sp_opacity.valueChanged.connect(self._on_app_opacity)
+        self.card_detail.add(
+            Row("细条不透明度", "100% 为完全不透明，数值越低越通透；只作用于这个软件", self.sp_opacity)
+        )
+
         self.cb_len_mode = ComboBox(self)
         self.cb_len_mode.addItems(LEN_MODE_LABELS)
         self.cb_len_mode.setFixedWidth(150)
         self.cb_len_mode.activated.connect(self._on_len_mode)
-        self.card_strip.add(
-            Row("细条长度模式", "满屏 = 铺满整条屏幕边；窗口高度 = 与窗口贴边一边等长；隐藏 = 不显示细条", self.cb_len_mode)
+        self.card_detail.add(
+            Row(
+                "细条长度模式",
+                "满屏 = 铺满整条屏幕边；窗口高度 = 与窗口贴边一边等长；隐藏 = 不显示细条；自定义 = 使用「在桌面上调整…」拖出来的位置与长度",
+                self.cb_len_mode,
+            )
         )
-        self.sp_length = self._spin(40, 3000, "px", 170, step=10)
-        self.sp_length.valueChanged.connect(lambda v: self._set("strip_length", int(v)))
-        self.card_strip.add(
-            Row("自定义细条长度", "仅模式为「自定义」时生效；左右贴边时是高度，上下贴边时是长度", self.sp_length)
+
+        self.btn_desktop_pos = PushButton("在桌面上调整…", self)
+        self.btn_desktop_pos.setIcon(FIF.VIEW)
+        self.btn_desktop_pos.setToolTip(
+            "在真实桌面上直接调整这个软件的细条：可切换左 / 右 / 上 / 下边缘，拖动细条改位置与长度，拖内侧把手改厚度（Esc 完成）"
         )
-        self.sp_vis = self._spin(4, 40, "px", 170)
-        self.sp_vis.valueChanged.connect(lambda v: self._set("visible_pixels", int(v)))
-        self.card_strip.add(Row("细条厚度", "细条贴在屏幕边缘的宽度，数值越大越显眼", self.sp_vis))
-        self.vbox.addWidget(self.card_strip)
+        self.btn_desktop_pos.clicked.connect(self._open_desktop_editor)
+        self.card_detail.add(
+            Row(
+                "细条位置、长度与厚度",
+                "点右侧「在桌面上调整…」直接在桌面边缘拖动真实细条：顶部按钮切换要调整的边（左 / 右 / 上 / 下），拖动细条改位置、拖两端改长度、拖细条内侧的小把手改厚度；只作用于这个软件",
+                self.btn_desktop_pos,
+            )
+        )
+        self.lbl_edge_summary = mute_label(CaptionLabel("", self))
+        self.lbl_edge_summary.setWordWrap(True)
+        self.card_detail.add(self.lbl_edge_summary)
+
+        self.sw_taskbar = SwitchButton(self)
+        self.sw_taskbar.setOnText("开启")
+        self.sw_taskbar.setOffText("关闭")
+        self.sw_taskbar.checkedChanged.connect(self._on_taskbar_switch)
+        self.card_detail.add(
+            Row(
+                "在下方任务栏隐藏该软件",
+                "开启后，这个软件的窗口不在屏幕下方的任务栏显示按钮（仍可用边缘细条唤出；退出 MarginTab 时自动恢复）；关闭后恢复显示任务栏按钮",
+                self.sw_taskbar,
+            )
+        )
+        self.card_detail.setVisible(False)
+        self.vbox.addWidget(self.card_detail)
 
         # -- hide / reveal
         self.card_hide = Card("收起与唤出")
@@ -157,7 +231,7 @@ class DockPage(Page):
         self.card_hide.add(
             Row(
                 "展开时回到停靠前的位置",
-                "收起后再展开时窗口回到停靠前的位置，不会跳到屏幕边缘；屏幕边缘到窗口之间（窗口上下范围内）的空隙也算窗口的一部分，鼠标在里面不会收起（适合超宽屏）",
+                "收起后再展开时窗口回到停靠前的位置，不会跳到屏幕边缘（适合超宽屏）；鼠标移到窗口上后再移出窗口就会收起，屏幕边缘到窗口之间的空隙不算窗口的一部分",
                 self.sw_keep,
             )
         )
@@ -196,7 +270,7 @@ class DockPage(Page):
         self.btn_magnet_preview.setToolTip("在屏幕上高亮显示磁吸距离和系统分屏保留区的实际范围")
         self.btn_magnet_preview.clicked.connect(self._preview_magnet)
         self.card_drag.add(
-            Row("磁吸距离", "松手时窗口边缘（或鼠标）离屏幕边小于这个距离就会停靠，不含最外侧的系统分屏保留区；输入完成后会在屏幕上预览实际范围", [self.sp_magnet, self.btn_magnet_preview])
+            Row("磁吸距离", "松手时窗口边缘（或鼠标）离屏幕边小于这个距离就会停靠，不含最外侧的系统分屏保留区；输入完成后会在屏幕上预览实际范围", [self.btn_magnet_preview, self.sp_magnet])
         )
         self.sp_edge_pct = self._spin(0, 50, "%", 170)
         self.sp_edge_pct.valueChanged.connect(lambda v: self._set("edge_switch_pct", int(v)))
@@ -209,30 +283,17 @@ class DockPage(Page):
         )
         self.vbox.addWidget(self.card_drag)
 
-        # -- auto dock apps
-        self.card_auto = Card(
-            "自动贴边的应用",
-            "名单里的应用每次打开（或重新切到前台）都会自动停靠到指定边缘；可在右侧选择停靠到 左 / 右 / 上 / 下，点 × 移出名单",
-        )
-        self.auto_layout = QVBoxLayout()
-        self.auto_layout.setSpacing(6)
-        self.card_auto.add_layout(self.auto_layout)
-        row_auto = QHBoxLayout()
-        row_auto.setSpacing(10)
-        b_auto = PushButton("从运行中的应用选择…", self)
-        b_auto.setIcon(FIF.SEARCH)
-        b_auto.clicked.connect(self._pick_auto)
-        row_auto.addWidget(b_auto)
-        row_auto.addStretch(1)
-        self.card_auto.add_layout(row_auto)
-        self.vbox.addWidget(self.card_auto)
-
-        # -- docked windows
-        self.card_docked = Card("已停靠的窗口", "当前被贴边管理的窗口；可在这里更改停靠位置（左 / 右 / 上 / 下），点「×」取消停靠。已停靠的窗口直接拖标题栏或边框调整位置、大小，停靠状态保持不变")
-        self.dock_list = QVBoxLayout()
-        self.dock_list.setSpacing(6)
-        self.card_docked.add_layout(self.dock_list)
-        self.vbox.addWidget(self.card_docked)
+        # desktop overlay editor state
+        self._desktop_editor = None
+        self._desktop_edge = "left"
+        self._desktop_timer = QTimer(self)
+        self._desktop_timer.setSingleShot(True)
+        self._desktop_timer.setInterval(60)
+        self._desktop_timer.timeout.connect(self._apply_desktop)
+        self._pending_desktop = None
+        self._pending_thick = None
+        self._applying_desktop = False
+        self._loading = False
 
     def _spin(self, lo, hi, suffix, width, step=1):
         sb = SpinBox(self)
@@ -253,10 +314,320 @@ class DockPage(Page):
             return
         self.win.update_edge(edge, on)
 
-    def _on_color(self, color):
+    # -------------------------------------------------- selected app helpers
+    def _ensure_app(self):
+        entries = []
+        for e in self.win.cfg.get("auto_dock", []) or []:
+            if isinstance(e, dict):
+                p = (e.get("process") or "").lower()
+                if p:
+                    entries.append(p)
+        if self._app and self._app in entries:
+            return self._app
+        self._app = entries[0] if entries else None
+        return self._app
+
+    def _exe_for(self, proc):
+        pl = (proc or "").lower()
+        if not pl:
+            return ""
+        for e in self.win.cfg.get("auto_dock", []) or []:
+            if isinstance(e, dict) and (e.get("process") or "").lower() == pl and e.get("exe"):
+                return e["exe"]
+        try:
+            for a in running_apps():
+                if a["process"].lower() == pl:
+                    return a.get("exe", "")
+        except Exception:
+            pass
+        return ""
+
+    def _app_style(self, proc=None):
+        proc = (proc or self._app or "").lower()
+        d = self.win.cfg["dock"]
+        styles = d.get("app_styles") or {}
+        st = styles.get(proc) if isinstance(styles, dict) else None
+        return st if isinstance(st, dict) else {}
+
+    def _effective_edge(self, proc, edge):
+        d = self.win.cfg["dock"]
+        ep = d.get("edge_pos")
+        e = ep.get(edge) if isinstance(ep, dict) else None
+        if not isinstance(e, dict):
+            e = {}
+        al = e.get("align", d.get("strip_align", "window"))
+        if al not in ALIGN_KEYS:
+            al = "window"
+        try:
+            off = max(0, min(8000, int(e.get("offset", d.get("strip_offset", 0)))))
+        except (TypeError, ValueError):
+            off = 0
+        try:
+            ln = max(40, min(3000, int(e.get("length", d.get("strip_length", 200)))))
+        except (TypeError, ValueError):
+            ln = 200
+        aep = self._app_style(proc).get("edge_pos")
+        ae = aep.get(edge) if isinstance(aep, dict) else None
+        if isinstance(ae, dict):
+            a2 = ae.get("align", al)
+            if a2 in ALIGN_KEYS:
+                al = a2
+            try:
+                off = max(0, min(8000, int(ae.get("offset", off))))
+            except (TypeError, ValueError):
+                pass
+            try:
+                ln = max(40, min(3000, int(ae.get("length", ln))))
+            except (TypeError, ValueError):
+                pass
+        return {"align": al, "offset": off, "length": ln}
+
+    def _app_edge(self, proc=None):
+        proc = (proc or self._app or "").lower()
+        return C.auto_dock_edge(self.win.cfg, proc) or "left"
+
+    def _effective_opacity(self, proc):
+        d = self.win.cfg["dock"]
+        st = self._app_style(proc)
+        try:
+            return max(10, min(100, int(st.get("strip_opacity", d.get("strip_opacity", 95)))))
+        except (TypeError, ValueError):
+            return 95
+
+    def _effective_thickness(self, proc):
+        d = self.win.cfg["dock"]
+        st = self._app_style(proc)
+        try:
+            return max(4, min(40, int(st.get("visible_pixels", d.get("visible_pixels", 8)))))
+        except (TypeError, ValueError):
+            return 8
+
+    def _effective_len_mode(self, proc):
+        d = self.win.cfg["dock"]
+        st = self._app_style(proc)
+        mode = st.get("strip_length_mode", d.get("strip_length_mode", "custom"))
+        return mode if mode in LEN_MODE_KEYS else "custom"
+
+    def _effective_color_mode(self, proc):
+        d = self.win.cfg["dock"]
+        val = (d.get("app_colors") or {}).get((proc or "").lower())
+        if isinstance(val, str):
+            v = val.strip()
+            if v.lower() == "auto":
+                return "auto"
+            if QColor(v).isValid():
+                return "color"
+        return "auto" if d.get("strip_color_mode", "fixed") == "auto" else "color"
+
+    def _effective_color(self, proc):
+        d = self.win.cfg["dock"]
+        default = QColor(d.get("strip_color", "#29F1FF"))
+        if not default.isValid():
+            default = QColor("#29F1FF")
+        if self._effective_color_mode(proc) == "auto":
+            exe = self._exe_for(proc)
+            preview = auto_strip_color(exe) if exe else None
+            col = QColor(preview) if preview else default
+            return col if col.isValid() else default
+        val = (d.get("app_colors") or {}).get((proc or "").lower())
+        if isinstance(val, str) and val.strip().lower() != "auto" and QColor(val).isValid():
+            return QColor(val)
+        return default
+
+    def _edge_summary(self, proc):
+        edge = self._app_edge(proc)
+        e = self._effective_edge(proc, edge)
+        al = e["align"]
+        pos_txt = ALIGN_LABELS[ALIGN_KEYS.index(al)] if al in ALIGN_KEYS else al
+        mode = self._effective_len_mode(proc)
+        return "当前停靠边缘：%s　·　长度模式：%s　·　位置：%s（起点 %d px，长度 %d px）　·　厚度 %d px　·　不透明度 %d%%" % (
+            EDGE_LABELS.get(edge, edge),
+            LEN_MODE_LABELS[LEN_MODE_KEYS.index(mode)],
+            pos_txt,
+            int(e["offset"]),
+            int(e["length"]),
+            self._effective_thickness(proc),
+            self._effective_opacity(proc),
+        )
+
+    def _desktop_summary(self, proc):
+        ed = self._desktop_editor
+        if ed is None:
+            return self._edge_summary(proc)
+        edge = ed._edge
+        return "正在调整这个软件的细条：%s　·　起点 %d px　·　长度 %d px　·　厚度 %d px　·　不透明度 %d%%　（点顶部按钮可切换左 / 右 / 上 / 下）" % (
+            EDGE_LABELS.get(edge, edge),
+            int(ed._offset),
+            int(ed._length),
+            int(ed._thick_px),
+            self._effective_opacity(proc),
+        )
+
+    def _reload_app_list(self):
+        clear_layout(self.app_layout)
+        self._app_rows = {}
+        entries = self.win.cfg.get("auto_dock", []) or []
+        if not entries:
+            self.app_layout.addWidget(
+                mute_label(
+                    CaptionLabel(
+                        "还没有贴靠的应用。点下面「选择运行中的应用贴靠…」选择一个正在运行的应用，之后这里会显示它的专属设置。",
+                        self,
+                    )
+                )
+            )
+            return
+        exe_map = {}
+        try:
+            exe_map = {a["process"].lower(): a.get("exe", "") for a in running_apps()}
+        except Exception:
+            pass
+        for e in entries:
+            proc = e.get("process", "")
+            pl = proc.lower()
+            edge = e.get("edge", "left")
+            cb = ComboBox(self)
+            cb.addItems(["左侧", "右侧", "顶部", "底部"])
+            cb.setCurrentIndex(EDGE_ORDER.index(edge) if edge in EDGE_ORDER else 0)
+            cb.setFixedWidth(96)
+            cb.setToolTip("这个软件打开 / 切到前台时自动停靠到哪条边")
+            cb.activated.connect(lambda idx, p=proc: self.win.set_auto_dock_edge(p, EDGE_ORDER[idx]))
+            t = TransparentToolButton(FIF.DELETE, self)
+            t.setToolTip("移出贴边应用（取消停靠并恢复该软件的默认设置与任务栏按钮）")
+            t.clicked.connect(lambda checked=False, p=proc: self.win.remove_auto_dock(p))
+            exe = exe_map.get(pl) or e.get("exe", "")
+            selected = (pl == (self._app or "").lower())
+            sub = "%s  ·  停靠到%s" % (proc, EDGE_LABELS.get(edge, "左侧"))
+            if selected:
+                sub += "  ·  正在设置"
+            row = AppRow(
+                icon_for_exe(exe),
+                os.path.splitext(proc)[0],
+                sub,
+                [cb, t],
+                self,
+                selectable=True,
+                selected=selected,
+            )
+            row.clicked.connect(lambda p=pl: self._select_app(p))
+            self._app_rows[pl] = row
+            self.app_layout.addWidget(row)
+
+    def _reload_app_detail(self):
+        proc = (self._app or "").lower()
+        if not proc:
+            self.card_detail.setVisible(False)
+            return
+        self.card_detail.setVisible(True)
+        d = self.win.cfg["dock"]
+        st = self._app_style(proc)
+        self.lbl_detail_title.setText("应用设置 · %s" % os.path.splitext(proc)[0])
+        mode = self._effective_color_mode(proc)
+        self.cb_app_color_mode.setCurrentIndex(1 if mode == "auto" else 0)
+        self.btn_app_color.setColor(self._effective_color(proc))
+        self.btn_app_color.setEnabled(mode != "auto")
+        if mode == "auto":
+            self.btn_app_color.setToolTip("自动模式下颜色由该软件图标的主色生成；切回「自定义颜色」后可手动选择")
+        else:
+            self.btn_app_color.setToolTip("这个软件停靠时细条使用的颜色（点击选择）")
+        self.sp_opacity.setValue(self._effective_opacity(proc))
+        lm = self._effective_len_mode(proc)
+        self.cb_len_mode.setCurrentIndex(LEN_MODE_KEYS.index(lm))
+        self.sw_taskbar.setChecked(bool(st.get("hide_taskbar", False)))
+        self.lbl_edge_summary.setText(
+            self._desktop_summary(proc) if self._desktop_editor is not None else self._edge_summary(proc)
+        )
+
+    def _select_app(self, proc):
+        pl = (proc or "").lower()
+        if not pl:
+            return
+        was = self._loading
+        self._loading = True
+        try:
+            self._app = pl
+            self._reload_app_list()
+            self._reload_app_detail()
+        finally:
+            self._loading = was
+
+    def refresh_apps(self):
+        """Lightweight refresh of the app list / detail card (keeps the selection)."""
+        was = self._loading
+        self._loading = True
+        try:
+            self._ensure_app()
+            if self._desktop_editor is None:
+                self._reload_app_list()
+            self._reload_app_detail()
+        finally:
+            self._loading = was
+
+    def _pick_app(self):
         if self._loading:
             return
-        self.win.update_dock("strip_color", QColor(color).name().upper())
+        apps = running_apps()
+        if not apps:
+            self.win.toast("提示", "没有找到正在运行的应用窗口")
+            return
+        dlg = AppPickerDialog(apps, self.win, title="选择要贴靠的应用")
+        if dlg.exec():
+            a = dlg.selected()
+            if not a:
+                return
+            proc = a["process"]
+            added = self.win.add_auto_dock(proc, a.get("name") or os.path.splitext(proc)[0], a.get("exe", ""))
+            if added:
+                self.win.add_app_color(proc, a.get("exe", ""), "auto")
+                self._app = proc.lower()
+                self.win.toast("已添加", "%s 已贴靠到屏幕左侧，可在下方调整它的专属设置" % proc)
+            else:
+                self._app = proc.lower()
+                self.win.toast("提示", "%s 已在贴边应用列表中" % proc)
+            self.refresh_apps()
+            # dock the running windows of this app right away so the user sees
+            # the strip immediately after picking it
+            try:
+                self.win.dock_process_now(proc, self._app_edge(proc))
+            except Exception:
+                pass
+
+    def _on_app_color_mode(self, idx):
+        if self._loading or not self._app:
+            return
+        mode = APPCOLOR_MODE_KEYS[idx] if 0 <= idx < len(APPCOLOR_MODE_KEYS) else "color"
+        if mode == "auto":
+            self.win.set_app_color(self._app, "auto")
+            return
+        d = self.win.cfg["dock"]
+        val = (d.get("app_colors") or {}).get(self._app)
+        if not (isinstance(val, str) and val.strip().lower() != "auto" and QColor(val).isValid()):
+            col = QColor(d.get("strip_color", "#29F1FF"))
+            if not col.isValid():
+                col = QColor("#29F1FF")
+            val = col.name().upper()
+        self.win.set_app_color(self._app, val)
+
+    def _on_app_color_pick(self, color):
+        if self._loading or not self._app:
+            return
+        self.win.set_app_color(self._app, QColor(color).name().upper())
+
+    def _on_app_opacity(self, v):
+        if self._loading or not self._app:
+            return
+        self.win.set_app_style(self._app, {"strip_opacity": int(v)})
+
+    def _on_len_mode(self, idx):
+        if self._loading or not self._app:
+            return
+        mode = LEN_MODE_KEYS[idx] if 0 <= idx < len(LEN_MODE_KEYS) else "custom"
+        self.win.set_app_style(self._app, {"strip_length_mode": mode})
+
+    def _on_taskbar_switch(self, checked):
+        if self._loading or not self._app:
+            return
+        self.win.set_app_style(self._app, {"hide_taskbar": bool(checked)})
 
     def _on_magnet_changed(self, v):
         if self._loading:
@@ -328,78 +699,149 @@ class DockPage(Page):
         self.win.update_dock_multi({"custom_curves": customs, "reveal_curve": cur})
         self._refresh_curve_combo(cur)
 
-    def _on_len_mode(self, idx):
+    # -------------------------------------------------- desktop overlay editor
+    def _open_desktop_editor(self):
         if self._loading:
             return
-        mode = LEN_MODE_KEYS[idx] if 0 <= idx < len(LEN_MODE_KEYS) else "custom"
-        self.sp_length.setEnabled(mode == "custom")
-        self.win.update_dock("strip_length_mode", mode)
-
-    def _pick_auto(self):
-        apps = running_apps()
-        if not apps:
-            self.win.toast("提示", "没有找到正在运行的应用窗口")
+        proc = (self._app or "").lower()
+        if not proc:
+            self.win.toast("提示", "请先在上方「贴边应用」里选择一个应用")
             return
-        dlg = AppPickerDialog(apps, self.win, title="添加到自动贴边名单")
-        if dlg.exec():
-            a = dlg.selected()
-            if a:
-                if self.win.add_auto_dock(a["process"], a["name"], a.get("exe", "")):
-                    self.win.toast("已添加", "%s 已加入自动贴边名单" % a["process"])
-                else:
-                    self.win.toast("提示", "%s 已在自动贴边名单中" % a["process"])
+        self._close_desktop_editor()
+        d = self.win.cfg["dock"]
+        edge = self._app_edge(proc)
+        app_style = {
+            "strip_opacity": self._effective_opacity(proc),
+            "visible_pixels": self._effective_thickness(proc),
+            "strip_length_mode": self._effective_len_mode(proc),
+            "edge_pos": {e: self._effective_edge(proc, e) for e in EDGE_ORDER},
+            "color": self._effective_color(proc).name().upper(),
+        }
+        self._desktop_edge = edge
+        ed = DesktopStripEditor(d, self.win, edge=edge, app_style=app_style)
+        ed.positionChanged.connect(self._on_desktop_pos)
+        ed.thicknessChanged.connect(self._on_desktop_thick)
+        ed.edgeChanged.connect(self._on_desktop_edge)
+        ed.finished.connect(self._on_desktop_finished)
+        self._desktop_editor = ed
+        self._pending_desktop = None
+        self._pending_thick = None
+        ed.show_overlay()
 
-    def _reload_auto_list(self):
-        clear_layout(self.auto_layout)
-        entries = self.win.cfg.get("auto_dock", [])
-        if not entries:
-            self.auto_layout.addWidget(mute_label(CaptionLabel("暂无自动贴边的应用", self)))
-            return
-        exe_map = {a["process"].lower(): a["exe"] for a in running_apps()}
-        for e in entries:
-            proc = e.get("process", "")
-            edge = e.get("edge", "left")
-            cb = ComboBox(self)
-            cb.addItems(["左侧", "右侧", "顶部", "底部"])
-            cb.setCurrentIndex(EDGE_ORDER.index(edge) if edge in EDGE_ORDER else 0)
-            cb.setFixedWidth(96)
-            cb.activated.connect(lambda idx, p=proc: self.win.set_auto_dock_edge(p, EDGE_ORDER[idx]))
-            t = TransparentToolButton(FIF.DELETE, self)
-            t.setToolTip("移出自动贴边名单")
-            t.clicked.connect(lambda checked=False, p=proc: self.win.remove_auto_dock(p))
-            exe = exe_map.get(proc.lower()) or e.get("exe", "")
-            self.auto_layout.addWidget(
-                AppRow(icon_for_exe(exe), os.path.splitext(proc)[0], proc + "  ·  自动贴边", [cb, t], self)
-            )
+    def _close_desktop_editor(self):
+        ed = self._desktop_editor
+        if ed is not None:
+            # commit any pending position / thickness / edge change before
+            # closing so nothing is lost when the overlay is closed from code
+            self._desktop_timer.stop()
+            self._apply_desktop(commit_edge=True)
+        self._desktop_editor = None
+        if ed is not None:
+            for sig, slot in (
+                (ed.positionChanged, self._on_desktop_pos),
+                (ed.thicknessChanged, self._on_desktop_thick),
+                (ed.edgeChanged, self._on_desktop_edge),
+                (ed.finished, self._on_desktop_finished),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
+            try:
+                ed.close()
+            except Exception:
+                pass
 
-    def set_docked(self, items):
-        clear_layout(self.dock_list)
-        if not items:
-            self.dock_list.addWidget(mute_label(CaptionLabel("暂无已停靠的窗口", self)))
+    def _update_detail_live(self):
+        proc = self._app
+        if not proc:
             return
-        for it in items:
-            state_txt = "已收起" if it.get("state") == "hidden" else "已停靠"
-            sub = "%s  ·  %s" % (it.get("process", ""), state_txt)
-            btns = []
-            cb = ComboBox(self)
-            cb.addItems(["左侧", "右侧", "顶部", "底部"])
-            edge = it.get("edge", "left")
-            cb.setCurrentIndex(EDGE_ORDER.index(edge) if edge in EDGE_ORDER else 0)
-            cb.setFixedWidth(96)
-            cb.activated.connect(
-                lambda idx, h=it["hwnd"]: self.win.native.move_window(h, EDGE_ORDER[idx])
-            )
-            btns.append(cb)
-            if it.get("state") == "hidden":
-                b = PushButton("展开", self)
-                b.setFixedWidth(72)
-                b.clicked.connect(lambda checked=False, h=it["hwnd"]: self.win.native.show_window(h))
-                btns.append(b)
-            t = TransparentToolButton(FIF.CLOSE, self)
-            t.setToolTip("取消停靠（还原到停靠前的位置和大小）")
-            t.clicked.connect(lambda checked=False, h=it["hwnd"]: self.win.native.undock_window(h))
-            btns.append(t)
-            self.dock_list.addWidget(AppRow(icon_for_exe(it.get("exe")), it.get("title", ""), sub, btns, self))
+        was = self._loading
+        self._loading = True
+        try:
+            if self._pending_desktop:
+                self.cb_len_mode.setCurrentIndex(LEN_MODE_KEYS.index("custom"))
+            self.lbl_edge_summary.setText(self._desktop_summary(proc))
+        finally:
+            self._loading = was
+        self._desktop_timer.start()
+
+    def _on_desktop_pos(self, edge, off, length):
+        if self._loading:
+            return
+        edge = edge if edge in EDGE_ORDER else "left"
+        off = max(0, min(8000, int(off)))
+        length = max(40, min(3000, int(length)))
+        self._pending_desktop = (edge, off, length)
+        self._desktop_edge = edge
+        self._update_detail_live()
+
+    def _on_desktop_thick(self, thick):
+        if self._loading:
+            return
+        self._pending_thick = max(4, min(40, int(thick)))
+        self._update_detail_live()
+
+    def _on_desktop_edge(self, edge):
+        if self._loading:
+            return
+        self._desktop_edge = edge if edge in EDGE_ORDER else "left"
+        self._update_detail_live()
+
+    def _apply_desktop(self, commit_edge=False):
+        if self._loading or self._applying_desktop:
+            return
+        proc = (self._app or "").lower()
+        if not proc:
+            return
+        pd = self._pending_desktop
+        pt = self._pending_thick
+        edge = self._desktop_edge
+        need_edge = bool(
+            commit_edge and edge in EDGE_ORDER and edge != self._app_edge(proc)
+        )
+        if not pd and pt is None and not need_edge:
+            return
+        self._pending_desktop = None
+        self._pending_thick = None
+        was = self._loading
+        self._loading = True
+        self._applying_desktop = True
+        try:
+            if pd:
+                edge_pd, off, length = pd
+                self.win.set_app_edge_pos(
+                    proc, edge_pd, align="custom", offset=int(off), length=int(length),
+                    extra={"strip_length_mode": "custom"},
+                )
+            if pt is not None:
+                self.win.set_app_style(proc, {"visible_pixels": int(pt)})
+            if need_edge:
+                # the edge picked in the desktop overlay becomes this app's dock
+                # edge: update the "贴边应用" row and really move its docked
+                # windows to the new edge (also when the app was docked via hotkey
+                # and is not in the auto-dock list)
+                try:
+                    self.win.set_auto_dock_edge(proc, edge)
+                except Exception:
+                    pass
+                try:
+                    self.win.move_docked_process(proc, edge)
+                except Exception:
+                    pass
+        finally:
+            self._loading = was
+            self._applying_desktop = False
+
+    def _on_desktop_finished(self):
+        self._desktop_timer.stop()
+        # right-click / Esc / Alt+F4: always commit the pending changes
+        self._apply_desktop(commit_edge=True)
+        self._desktop_editor = None
+        try:
+            self.win.refresh_pages()
+        except Exception:
+            pass
 
     def reload(self):
         d = self.win.cfg["dock"]
@@ -411,20 +853,15 @@ class DockPage(Page):
         self.sp_magnet.setValue(int(d.get("magnet_distance", 40)))
         self.sp_guard.setValue(int(d.get("snap_guard", 6)))
         self.sp_edge_pct.setValue(int(d.get("edge_switch_pct", 12)))
-        self.sp_vis.setValue(int(d.get("visible_pixels", 8)))
-        self.sp_opacity.setValue(int(d.get("strip_opacity", 95)))
-        self.sp_length.setValue(int(d.get("strip_length", 200)))
-        mode = d.get("strip_length_mode", "custom")
-        self.cb_len_mode.setCurrentIndex(LEN_MODE_KEYS.index(mode) if mode in LEN_MODE_KEYS else 0)
-        self.sp_length.setEnabled(mode == "custom")
-        self.btn_color.setColor(QColor(d.get("strip_color", "#29F1FF")))
         self.sp_zone.setValue(int(d.get("reveal_zone", 15)))
         self.sp_delay.setValue(int(d.get("hide_delay_ms", 280)))
         self.sp_anim.setValue(int(d.get("animation_ms", 230)))
         self._refresh_curve_combo()
         self.curve_preview.set_duration(int(d.get("animation_ms", 230)))
         self.sw_keep.setChecked(bool(d.get("keep_position", True)))
-        self._reload_auto_list()
+        self._ensure_app()
+        self._reload_app_list()
+        self._reload_app_detail()
         self._loading = False
 
 
@@ -593,6 +1030,21 @@ class SettingsPage(Page):
         self.card_start.add(
             Row("开机自启动", "登录 Windows 后静默启动到系统托盘，不弹出主界面", self.sw_auto)
         )
+        self.sw_onboard = SwitchButton(self)
+        self.sw_onboard.setOnText("开启")
+        self.sw_onboard.setOffText("关闭")
+        self.sw_onboard.checkedChanged.connect(self._on_onboard_switch)
+        self.card_start.add(
+            Row("启动时显示新手引导", "首次使用或开启时，启动后弹出功能简介（可在引导里勾选「不再提醒」）", self.sw_onboard)
+        )
+        row_ob = QHBoxLayout()
+        row_ob.setSpacing(10)
+        b_ob = PushButton("查看新手引导", self)
+        b_ob.setIcon(FIF.HELP)
+        b_ob.clicked.connect(self.win.show_onboarding)
+        row_ob.addWidget(b_ob)
+        row_ob.addStretch(1)
+        self.card_start.add_layout(row_ob)
         self.vbox.addWidget(self.card_start)
 
         self.card_info = Card("程序信息")
@@ -612,6 +1064,27 @@ class SettingsPage(Page):
         row.addStretch(1)
         self.card_info.add_layout(row)
         self.vbox.addWidget(self.card_info)
+
+        self.card_update = Card("更新")
+        self.sw_upd = SwitchButton(self)
+        self.sw_upd.setOnText("开启")
+        self.sw_upd.setOffText("关闭")
+        self.sw_upd.checkedChanged.connect(self._on_autoupdate)
+        self.card_update.add(
+            Row("启动时自动检查更新", "启动后在后台检查 GitHub 上是否有新版本，有新版本时提示", self.sw_upd)
+        )
+        self.lbl_update = mute_label(CaptionLabel("", self))
+        self.btn_update = PushButton("检查更新", self)
+        self.btn_update.setIcon(FIF.SYNC)
+        self.btn_update.clicked.connect(lambda: self.win.check_updates(True))
+        self.card_update.add(
+            Row(
+                "检查新版本",
+                "发现新版本时可直接在软件内下载并安装（配置与设置会保留）；安装失败时会打开 GitHub 下载页",
+                [self.lbl_update, self.btn_update],
+            )
+        )
+        self.vbox.addWidget(self.card_update)
 
         self.card_credit = Card("开源与致谢")
         self.card_credit.add(
@@ -678,9 +1151,27 @@ class SettingsPage(Page):
         cfg["autostart"] = bool(checked)
         self.win._apply(cfg)
 
+    def _on_onboard_switch(self, checked):
+        if self._loading:
+            return
+        self.win.set_show_onboarding(bool(checked))
+
+    def _on_autoupdate(self, checked):
+        if self._loading:
+            return
+        self.win.set_check_updates(bool(checked))
+
+    def set_update_status(self, text):
+        try:
+            self.lbl_update.setText(text or "")
+        except Exception:
+            pass
+
     def reload(self):
         self._loading = True
         self.sw_auto.setChecked(bool(self.win.cfg.get("autostart", False)))
+        self.sw_onboard.setChecked(bool(self.win.cfg.get("show_onboarding", True)))
+        self.sw_upd.setChecked(bool(self.win.cfg.get("check_updates", True)))
         self._loading = False
 
 

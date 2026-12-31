@@ -5,6 +5,7 @@ Usage:
 """
 
 import ctypes
+import json
 import os
 import sys
 
@@ -58,11 +59,47 @@ def main():
     native = NativeThread(cfg, bridge)
     native.start()
 
+    # restore windows docked before an in-app update (written by the old
+    # version into docked_state.json and copied next to the new exe)
+    try:
+        state_path = C.docked_state_path()
+        if os.path.isfile(state_path):
+            data = None
+            try:
+                with open(state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+            wins = data.get("windows") if isinstance(data, dict) else data
+            if isinstance(wins, list) and wins:
+                native.restore_docked(wins)
+                with open(C.log_path(), "a", encoding="utf-8") as f:
+                    f.write("[restore] queued %d docked windows from previous version\n" % len(wins))
+            try:
+                os.remove(state_path)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     win = MainWindow(native, bridge)
     # launched by Windows startup → stay silently in the tray, no main window
     silent = any(a in sys.argv[1:] for a in ("--autostart", "--minimized", "--silent", "--tray"))
     if not silent:
         win.show()
+        # first run (or "启动时显示新手引导" enabled): show the welcome guide
+        if cfg.get("show_onboarding", True):
+            from PySide6.QtCore import QTimer
+
+            def _show_guide():
+                try:
+                    with open(C.log_path(), "a", encoding="utf-8") as f:
+                        f.write("[onboarding] open welcome guide\n")
+                except Exception:
+                    pass
+                win.show_onboarding()
+
+            QTimer.singleShot(800, _show_guide)
 
     rc = app.exec()
     try:
